@@ -291,14 +291,14 @@ namespace pipeann {
     // Estimate the number of SSD pages read during in-filter preparation.
     virtual uint32_t estimate_infilter_reads(const Attribute &query) = 0;
     // Pre-scan cold/rare attribute entries from SSD before graph traversal.
-    // Returns a VectorIDList of cold-attribute matches for use in is_member_approx().
-    virtual VectorIDList prepare_in_filter(const Attribute &query, AlignedFileReader *reader) = 0;
+    // Returns a ColdIDList of cold-attribute matches for use in is_member_approx().
+    virtual ColdIDList prepare_in_filter(const Attribute &query, AlignedFileReader *reader) = 0;
     // Batched fast in-memory approximate membership check. Guarantees no false negatives:
     // bit i of *is_member is 0 only if target_ids[i] is definitely invalid.
     // Concrete implementations prefetch their per-vector structures across the batch.
     // The `list` parameter contains pre-scanned cold-attribute matches from prepare_in_filter().
     virtual void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query,
-                                  const VectorIDList &list, Bitset *is_member) = 0;
+                                  const ColdIDList &list, Bitset *is_member) = 0;
 
     // In-filter search pins this for the whole graph traversal (see
     // Selector::lock_shared) instead of locking inside every is_member_approx
@@ -369,6 +369,14 @@ namespace pipeann {
       for (uint32_t i = 0; i < k; i++) {
         uint32_t bit = (h1 + i * h2) % bits;
         if (!(data[bit / 8] & (1u << (bit % 8))))
+          return false;
+      }
+      return true;
+    }
+
+    bool contains(const BloomFilter &other) const {
+      for (uint32_t b = 0; b < size; ++b) {
+        if ((data[b] & other.data[b]) != other.data[b])
           return false;
       }
       return true;
@@ -744,45 +752,49 @@ namespace pipeann {
       return count * sizeof(uint32_t) / SECTOR_LEN;
     }
 
-    VectorIDList prepare_in_filter(const Attribute &query, AlignedFileReader *reader) override {
+    ColdIDList prepare_in_filter(const Attribute &query, AlignedFileReader *reader) override {
       Attribute cold_labels;
       for (auto &label : query) {
         if (is_cold_label(label)) {
           cold_labels.push_back(label);
         }
       }
-      return pre_filter(cold_labels, reader);
+      return ColdIDList(pre_filter(cold_labels, reader));
     }
 
-    void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query, const VectorIDList &cold_list,
+    void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query, const ColdIDList &cold_list,
                           Bitset *is_member) override {
       is_member->reset();
-      Attribute hot_labels;
+      const uint32_t B = bloom_bytes_per_point_;
+      std::vector<uint8_t> hot_masks;
+      size_t n_hot = 0;
       for (uint32_t label : query) {
         if (!is_cold_label(label)) {
-          hot_labels.push_back(label);
+          hot_masks.resize((n_hot + 1) * B, 0);
+          BloomFilter(&hot_masks[n_hot * B], B).add(label);
+          ++n_hot;
         }
       }
 
       constexpr size_t kPrefetchDist = 16;
       for (size_t i = 0; i < n && i < kPrefetchDist; ++i) {
-        pipeann::cpu_prefetch_t0(&bloom_filters_[(size_t) target_ids[i] * bloom_bytes_per_point_]);
+        pipeann::cpu_prefetch_t0(&bloom_filters_[(size_t) target_ids[i] * B]);
       }
       for (size_t i = 0; i < n; ++i) {
         if (i + kPrefetchDist < n) {
-          pipeann::cpu_prefetch_t0(&bloom_filters_[(size_t) target_ids[i + kPrefetchDist] * bloom_bytes_per_point_]);
+          pipeann::cpu_prefetch_t0(&bloom_filters_[(size_t) target_ids[i + kPrefetchDist] * B]);
         }
         const uint32_t id = target_ids[i];
-        if (std::binary_search(cold_list.begin(), cold_list.end(), id)) {
-          is_member->set(i);
-          continue;
-        }
         auto bf = get_bloom_filter(id);
-        for (uint32_t label : hot_labels) {
-          if (bf.contains(label)) {
-            is_member->set(i);
+        bool matched = false;
+        for (size_t j = 0; j < n_hot; ++j) {
+          if (bf.contains(BloomFilter(&hot_masks[j * B], B))) {
+            matched = true;
             break;
           }
+        }
+        if (matched || cold_list.contains(id)) {
+          is_member->set(i);
         }
       }
     }
@@ -894,7 +906,7 @@ namespace pipeann {
       return count * sizeof(uint32_t) / SECTOR_LEN;
     }
 
-    VectorIDList prepare_in_filter_and(const Attribute &query, AlignedFileReader *reader) {
+    ColdIDList prepare_in_filter_and(const Attribute &query, AlignedFileReader *reader) {
       Attribute cold_labels;
       for (auto &label : query) {
         if (is_cold_label(label)) {
@@ -902,21 +914,22 @@ namespace pipeann {
         }
       }
       if (cold_labels.empty()) {
-        return VectorIDList();
+        return ColdIDList();
       }
-      return pre_filter_and(cold_labels, reader);
+      return ColdIDList(pre_filter_and(cold_labels, reader));
     }
 
     void is_member_approx_and(const uint32_t *target_ids, size_t n, const Attribute &query,
-                              const VectorIDList &cold_list, Bitset *is_member) {
+                              const ColdIDList &cold_list, Bitset *is_member) {
       is_member->reset();
       bool has_cold = false;
-      Attribute hot_labels;
+      std::vector<uint8_t> hot_mask(bloom_bytes_per_point_, 0);
+      BloomFilter hot_bf(hot_mask.data(), bloom_bytes_per_point_);
       for (uint32_t label : query) {
         if (is_cold_label(label)) {
           has_cold = true;
         } else {
-          hot_labels.push_back(label);
+          hot_bf.add(label);
         }
       }
 
@@ -929,18 +942,13 @@ namespace pipeann {
           pipeann::cpu_prefetch_t0(&bloom_filters_[(size_t) target_ids[i + kPrefetchDist] * bloom_bytes_per_point_]);
         }
         const uint32_t id = target_ids[i];
-        if (has_cold && !std::binary_search(cold_list.begin(), cold_list.end(), id)) {
+        if (!get_bloom_filter(id).contains(hot_bf)) {
           continue;
         }
-        auto bf = get_bloom_filter(id);
-        bool ok = true;
-        for (uint32_t label : hot_labels) {
-          if (!bf.contains(label)) {
-            ok = false;
-            break;
-          }
+        if (has_cold && !cold_list.contains(id)) {
+          continue;
         }
-        is_member->set(i, ok);
+        is_member->set(i);
       }
     }
 
@@ -1300,12 +1308,12 @@ namespace pipeann {
       return 0;
     }
 
-    VectorIDList prepare_in_filter(const Attribute &query, AlignedFileReader *reader) override {
-      return VectorIDList();
+    ColdIDList prepare_in_filter(const Attribute &query, AlignedFileReader *reader) override {
+      return ColdIDList();
     }
 
     void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query,
-                          const VectorIDList & /*list*/, Bitset *is_member) override {
+                          const ColdIDList & /*list*/, Bitset *is_member) override {
       is_member->reset();
       const uint32_t l = query[0];
       const uint32_t r = query.size() > 1 ? query[1] : l + 1;
@@ -1903,13 +1911,13 @@ namespace pipeann {
       return result;
     }
 
-    VectorIDList prepare_in_filter(const Attribute &, AlignedFileReader *) override {
-      return VectorIDList();
+    ColdIDList prepare_in_filter(const Attribute &, AlignedFileReader *) override {
+      return ColdIDList();
     }
 
     // --- is_member_approx ---
 
-    void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query, const VectorIDList &cold_list,
+    void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query, const ColdIDList &cold_list,
                           Bitset *is_member) override {
       is_member->reset();
       const uint32_t qh = hash_packed(query);
@@ -1926,12 +1934,11 @@ namespace pipeann {
           pipeann::cpu_prefetch_t0(&hashes_[target_ids[i + kPrefetchDist]]);
         }
         const uint32_t id = target_ids[i];
-        is_member->set(i, std::binary_search(cold_list.begin(), cold_list.end(), id) ||
-                              (id < n_hashes && hashes_[id] == qh));
+        is_member->set(i, (id < n_hashes && hashes_[id] == qh) || cold_list.contains(id));
       }
     }
 
-    void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query, const VectorIDList &,
+    void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query, const ColdIDList &,
                           Direction dir, Bitset *is_member) {
       is_member->reset();
       if (bucket_boundaries_[dir].empty()) {

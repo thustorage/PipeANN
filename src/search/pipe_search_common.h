@@ -141,25 +141,29 @@ namespace pipeann {
       Bitset approx_bits;
 
       auto scan_approx_nbrs = [&](const uint32_t *src_ids, unsigned count, unsigned cap) {
-        if constexpr (!std::is_same_v<SpecFn, AlwaysTrue>) {
-          is_member_approx(src_ids, count, &approx_bits);
-        }
-        for (unsigned m = 0; m < count && m < kPrefetchDist; ++m) {
-          visited.prefetch(src_ids[m]);
-        }
-        for (unsigned m = 0; m < count && nbors_cand_size < cap; ++m, ++seen) {
-          if (m + kPrefetchDist < count) {
-            visited.prefetch(src_ids[m + kPrefetchDist]);
-          }
-          bool ok = true;
+        for (unsigned base = 0; base < count && nbors_cand_size < cap; base += kMaxFilterBatch) {
+          const unsigned batch_n = std::min<unsigned>(kMaxFilterBatch, count - base);
+          const uint32_t *batch_ids = src_ids + base;
           if constexpr (!std::is_same_v<SpecFn, AlwaysTrue>) {
-            ok = approx_bits.test(m);
+            is_member_approx(batch_ids, batch_n, &approx_bits);
           }
-          if (ok) {
-            ++match;
-            if (visited.insert(src_ids[m])) {
-              nbr_handler->prefetch(src_ids[m]);
-              nbr_ids[nbors_cand_size++] = src_ids[m];
+          for (unsigned m = 0; m < batch_n && m < kPrefetchDist; ++m) {
+            visited.prefetch(batch_ids[m]);
+          }
+          for (unsigned m = 0; m < batch_n && nbors_cand_size < cap; ++m, ++seen) {
+            if (m + kPrefetchDist < batch_n) {
+              visited.prefetch(batch_ids[m + kPrefetchDist]);
+            }
+            bool ok = true;
+            if constexpr (!std::is_same_v<SpecFn, AlwaysTrue>) {
+              ok = approx_bits.test(m);
+            }
+            if (ok) {
+              ++match;
+              if (visited.insert(batch_ids[m])) {
+                nbr_handler->prefetch(batch_ids[m]);
+                nbr_ids[nbors_cand_size++] = batch_ids[m];
+              }
             }
           }
         }

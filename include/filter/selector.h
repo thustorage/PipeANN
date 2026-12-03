@@ -70,7 +70,7 @@ namespace pipeann {
     uint32_t key_;
     uint32_t base_key_;
     AttrIndex *attr_index_;
-    VectorIDList cold_list_;
+    ColdIDList cold_list_;
     LabelOrSelector(uint32_t key, uint32_t base_key, AttrIndex *attr_index)
         : key_(key), base_key_(base_key), attr_index_(attr_index) {
       attr_indexes_.push_back(attr_index_);
@@ -136,7 +136,7 @@ namespace pipeann {
     uint32_t key_;
     uint32_t base_key_;
     AttrIndex *attr_index_;
-    VectorIDList cold_list_;
+    ColdIDList cold_list_;
     LabelAndSelector(uint32_t key, uint32_t base_key, AttrIndex *attr_index)
         : key_(key), base_key_(base_key), attr_index_(attr_index) {
       attr_indexes_.push_back(attr_index_);
@@ -208,7 +208,7 @@ namespace pipeann {
     uint32_t key_;
     uint32_t base_key_;
     AttrIndex *attr_index_;
-    VectorIDList prepared_list_;
+    ColdIDList prepared_list_;
 
     RangeSelector(uint32_t key, uint32_t base_key, AttrIndex *attr_index)
         : key_(key), base_key_(base_key), attr_index_(attr_index) {
@@ -336,16 +336,20 @@ namespace pipeann {
 
     virtual void is_member(const uint32_t *target_ids, size_t n, const Attributes &query_attrs,
                            const Attributes *target_attrs, Bitset *is_member) override {
-      is_member->reset();
-      for (size_t i = 0; i < n; ++i) {
-        is_member->set(i);
+      if (selectors_.empty() || n == 0) {
+        is_member->reset();
+        for (size_t i = 0; i < n; ++i) {
+          is_member->set(i);
+        }
+        return;
       }
+      selectors_[0].first->is_member(target_ids, n, query_attrs, target_attrs, is_member);
       Bitset tmp;
-      for (auto &ss : selectors_) {
+      for (size_t i = 1; i < selectors_.size(); ++i) {
         if (!is_member->any()) {
           break;
         }
-        ss.first->is_member(target_ids, n, query_attrs, target_attrs, &tmp);
+        selectors_[i].first->is_member(target_ids, n, query_attrs, target_attrs, &tmp);
         *is_member &= tmp;
       }
     }
@@ -366,16 +370,20 @@ namespace pipeann {
 
     virtual void is_member_approx(const uint32_t *target_ids, size_t n, const Attributes &query_attrs,
                                   Bitset *is_member) override {
-      is_member->reset();
-      for (size_t i = 0; i < n; ++i) {
-        is_member->set(i);
+      if (selectors_.empty() || n == 0) {
+        is_member->reset();
+        for (size_t i = 0; i < n; ++i) {
+          is_member->set(i);
+        }
+        return;
       }
+      selectors_[0].first->is_member_approx(target_ids, n, query_attrs, is_member);
       Bitset tmp;
-      for (auto &ss : selectors_) {
+      for (size_t i = 1; i < selectors_.size(); ++i) {
         if (!is_member->any()) {
           break;
         }
-        ss.first->is_member_approx(target_ids, n, query_attrs, &tmp);
+        selectors_[i].first->is_member_approx(target_ids, n, query_attrs, &tmp);
         *is_member &= tmp;
       }
     }
@@ -491,7 +499,7 @@ namespace pipeann {
 
     Selector *selector_;
     uint32_t n_vectors_;
-    VectorIDList vector_id_set_;
+    ColdIDList vector_id_set_;
     NotSelector(Selector *selector, uint32_t n_vectors) : selector_(selector), n_vectors_(n_vectors) {
     }
 
@@ -549,14 +557,14 @@ namespace pipeann {
     }
 
     virtual void prepare_in_filter(const Attributes &query_attrs, AlignedFileReader *reader) override {
-      vector_id_set_ = this->pre_filter(query_attrs, reader);
+      vector_id_set_ = ColdIDList(this->pre_filter(query_attrs, reader));
     }
 
     virtual void is_member_approx(const uint32_t *target_ids, size_t n, const Attributes &,
                                   Bitset *is_member) override {
       is_member->reset();
       for (size_t i = 0; i < n; ++i) {
-        is_member->set(i, std::binary_search(vector_id_set_.begin(), vector_id_set_.end(), target_ids[i]));
+        is_member->set(i, vector_id_set_.contains(target_ids[i]));
       }
     }
   };
@@ -568,7 +576,7 @@ namespace pipeann {
     uint32_t key_;
     uint32_t base_key_;
     StringAttrIndex *attr_index_;
-    VectorIDList cold_list_;
+    ColdIDList cold_list_;
 
     StringEqSelector(uint32_t key, uint32_t base_key, AttrIndex *attr_index)
         : key_(key), base_key_(base_key), attr_index_(dynamic_cast<StringAttrIndex *>(attr_index)) {
@@ -669,20 +677,22 @@ namespace pipeann {
     }
 
     void prepare_in_filter(const Attributes &query_attrs, AlignedFileReader *reader) override {
-      cold_list_.clear();
+      VectorIDList merged;
       for_each_record(query_attrs.get(key_), [&](const uint32_t *data, uint32_t len) {
         auto sub = attr_index_->prepare_in_filter(make_record(data, len), reader);
-        cold_list_ = or_sorted_unique(cold_list_, sub);
+        merged = or_sorted_unique(merged, sub.ids);
       });
+      cold_list_ = ColdIDList(std::move(merged));
     }
 
     void is_member_approx(const uint32_t *target_ids, size_t n, const Attributes &query_attrs,
                           Bitset *is_member) override {
       is_member->reset();
       Bitset tmp;
+      static const ColdIDList kEmpty;
       bool first = true;
       for_each_record(query_attrs.get(key_), [&](const uint32_t *data, uint32_t len) {
-        attr_index_->is_member_approx(target_ids, n, make_record(data, len), first ? cold_list_ : VectorIDList(), &tmp);
+        attr_index_->is_member_approx(target_ids, n, make_record(data, len), first ? cold_list_ : kEmpty, &tmp);
         *is_member |= tmp;
         first = false;
       });
@@ -773,7 +783,7 @@ namespace pipeann {
       is_member->reset();
       Bitset tmp;
       for_each_record(query_attrs.get(key_), [&](const uint32_t *data, uint32_t len) {
-        attr_index_->is_member_approx(target_ids, n, make_record(data, len), VectorIDList(), StringAttrIndex::PREFIX,
+        attr_index_->is_member_approx(target_ids, n, make_record(data, len), ColdIDList(), StringAttrIndex::PREFIX,
                                       &tmp);
         *is_member |= tmp;
       });
@@ -862,7 +872,7 @@ namespace pipeann {
       is_member->reset();
       Bitset tmp;
       for_each_record(query_attrs.get(key_), [&](const uint32_t *data, uint32_t len) {
-        attr_index_->is_member_approx(target_ids, n, make_record(data, len), VectorIDList(), StringAttrIndex::SUFFIX,
+        attr_index_->is_member_approx(target_ids, n, make_record(data, len), ColdIDList(), StringAttrIndex::SUFFIX,
                                       &tmp);
         *is_member |= tmp;
       });

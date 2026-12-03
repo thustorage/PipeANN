@@ -189,6 +189,7 @@ namespace pipeann {
 
     // Double-buffer pipelined read.
     constexpr uint64_t N_READS = MAX_N_SECTOR_READS / 2;
+    static_assert(N_READS <= kMaxFilterBatch);
     std::vector<IORequest> reqs[2];
 
     auto send_read_cur = [&](size_t i) {
