@@ -2,10 +2,12 @@
 #define FILTER_UTILS_H_
 
 #include "ssd_index_defs.h"
+#include <bitset>
 #include <vector>
 
 namespace pipeann {
   using VectorIDList = std::vector<uint32_t>;
+  using Bitset = std::bitset<MAX_N_EDGES>;
   inline VectorIDList or_sorted_unique(const uint32_t *a, size_t a_size, const uint32_t *b, size_t b_size) {
     VectorIDList result;
     result.reserve(a_size + b_size);

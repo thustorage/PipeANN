@@ -8,6 +8,7 @@
 #endif
 
 #include "candidate_pool.h"
+#include "filter/filter_utils.h"
 
 namespace pipeann {
 
@@ -31,10 +32,10 @@ namespace pipeann {
   //     in_filter: selector->prefetch_approx(id, query_attrs).
   //
   template<typename T, typename TagT>
-  template<typename SpecFn, typename VerifyFn, typename PrefetchFn>
+  template<typename SpecFn, typename VerifyFn>
   void SSDIndex<T, TagT>::pipe_search_common(const T *query1, uint64_t k_search, uint32_t mem_L, uint64_t l_search,
                                              uint64_t l_pool, uint64_t beam_width, bool use_dense_nbrs,
-                                             SpecFn is_member_approx, VerifyFn is_member, PrefetchFn prefetch_approx,
+                                             SpecFn is_member_approx, VerifyFn is_member,
                                              std::vector<Neighbor> &full_retset, QueryStats *stats,
                                              InsertContext *insert_ctx, float range_partial, NodeOut *node_out) {
     QueryBuffer *query_buf = pop_query_buf(query1);
@@ -87,11 +88,11 @@ namespace pipeann {
     // --- Exact distance computation + membership verification ---
     uint64_t coord_buf_idx = 0;
     auto compute_exact_dists_and_push = [&](const DiskNode<T> &node, const unsigned id) -> bool {
-      float cur_expanded_dist = node_distance_->compare_sym(query_buf->aligned_query_, node.coords, meta_.data_dim);
-
       if (!is_member(id, node)) {
         return false;
       }
+
+      float cur_expanded_dist = node_distance_->compare_sym(query_buf->aligned_query_, node.coords, meta_.data_dim);
 
       full_retset.push_back(Neighbor(id, cur_expanded_dist));
 
@@ -137,49 +138,43 @@ namespace pipeann {
       // current check's work. No-op for non-filter searches (prefetch_approx is empty).
       // 8 measured best on SIFT1B (deeper prefetch evicts before use).
       constexpr unsigned kPrefetchDist = 8;
+      Bitset approx_bits;
 
-      // 1-hop neighbors that are approximate members.
-      for (unsigned m = 0; m < node.nnbrs && m < kPrefetchDist; ++m) {
-        prefetch_approx(node.nbrs[m]);
-        visited.prefetch(node.nbrs[m]);
-      }
-
-      for (unsigned m = 0; m < node.nnbrs && nbors_cand_size < node.nnbrs; ++m, ++seen) {
-        if (m + kPrefetchDist < node.nnbrs) {
-          prefetch_approx(node.nbrs[m + kPrefetchDist]);
-          visited.prefetch(node.nbrs[m + kPrefetchDist]);
+      auto scan_approx_nbrs = [&](const uint32_t *src_ids, unsigned count, unsigned cap) {
+        if constexpr (!std::is_same_v<SpecFn, AlwaysTrue>) {
+          is_member_approx(src_ids, count, &approx_bits);
         }
-        if (is_member_approx(node.nbrs[m])) {
-          ++match;
-          if (visited.insert(node.nbrs[m])) {
-            nbr_handler->prefetch(node.nbrs[m]);
-            nbr_ids[nbors_cand_size++] = node.nbrs[m];
+        for (unsigned m = 0; m < count && m < kPrefetchDist; ++m) {
+          visited.prefetch(src_ids[m]);
+        }
+        for (unsigned m = 0; m < count && nbors_cand_size < cap; ++m, ++seen) {
+          if (m + kPrefetchDist < count) {
+            visited.prefetch(src_ids[m + kPrefetchDist]);
+          }
+          bool ok = true;
+          if constexpr (!std::is_same_v<SpecFn, AlwaysTrue>) {
+            ok = approx_bits.test(m);
+          }
+          if (ok) {
+            ++match;
+            if (visited.insert(src_ids[m])) {
+              nbr_handler->prefetch(src_ids[m]);
+              nbr_ids[nbors_cand_size++] = src_ids[m];
+            }
           }
         }
-      }
+      };
+
+      // 1-hop neighbors that are approximate members.
+      scan_approx_nbrs(node.nbrs, node.nnbrs, node.nnbrs);
 
       unsigned n_member = nbors_cand_size;
 
       // Only valid for in-filter search where dense neighbors were actually read from disk.
       if (use_dense_nbrs) {
         // 2-hop (dense) neighbors that are approximate members.
-        for (unsigned m = 0; m < node.n_dense_nbrs && m < kPrefetchDist; ++m) {
-          prefetch_approx(node.dense_nbrs[m]);
-          visited.prefetch(node.dense_nbrs[m]);
-        }
-
-        for (unsigned m = 0; m < node.n_dense_nbrs && nbors_cand_size < node.nnbrs; ++m, ++seen) {
-          if (m + kPrefetchDist < node.n_dense_nbrs) {
-            prefetch_approx(node.dense_nbrs[m + kPrefetchDist]);
-            visited.prefetch(node.dense_nbrs[m + kPrefetchDist]);
-          }
-          if (is_member_approx(node.dense_nbrs[m])) {
-            ++match;
-            if (visited.insert(node.dense_nbrs[m])) {
-              nbr_handler->prefetch(node.dense_nbrs[m]);
-              nbr_ids[nbors_cand_size++] = node.dense_nbrs[m];
-            }
-          }
+        if (nbors_cand_size < node.nnbrs) {
+          scan_approx_nbrs(node.dense_nbrs, node.n_dense_nbrs, node.nnbrs);
         }
         n_member = nbors_cand_size;
         // Remaining 1-hop neighbors for connectivity.

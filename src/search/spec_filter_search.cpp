@@ -207,32 +207,50 @@ namespace pipeann {
       }
     };
 
+    Bitset member_bits;
     auto poll_and_compute_prev = [&](size_t i) {
-      // compute the previous batch.
       uint64_t idx = (i / N_READS + 1) % 2;
       std::vector<IORequest> &prev_reqs = reqs[idx];
-      for (size_t j = 0; j < prev_reqs.size(); ++j) {
+      const size_t n_batch = prev_reqs.size();
+      uint32_t batch_ids[N_READS];
+      Attributes batch_attrs[N_READS];
+
+      for (size_t j = 0; j < n_batch; ++j) {
         while (!prev_reqs[j].finished) {
           reader->poll(ctx);
         }
-        auto node = node_from_page((char *) prev_reqs[j].buf, id2loc(retset[i - N_READS + j].id));
-        // Verify membership using the labels read from SSD (handles false positives from speculative pre-filter).
-        auto target_attrs = Attributes::deserialize((char *) node.attrs);
-        bool is_member =
-            (selector == nullptr || selector->is_member(retset[i - N_READS + j].id, query_attrs, target_attrs));
-        if (stats != nullptr) {
-          stats->n_filter_accessed_vectors[PRE_FILTER]++;
-          stats->n_filter_false_positives[PRE_FILTER] += !is_member;
+        batch_ids[j] = retset[i - N_READS + j].id;
+        auto node = node_from_page((char *) prev_reqs[j].buf, id2loc(batch_ids[j]));
+        batch_attrs[j] = Attributes::deserialize((char *) node.attrs);
+      }
+
+      if (selector == nullptr) {
+        member_bits.reset();
+        for (size_t j = 0; j < n_batch; ++j) {
+          member_bits.set(j);
         }
+      } else {
+        selector->is_member(batch_ids, n_batch, query_attrs, batch_attrs, &member_bits);
+      }
+
+      if (stats != nullptr) {
+        stats->n_filter_accessed_vectors[PRE_FILTER] += n_batch;
+        stats->n_filter_false_positives[PRE_FILTER] += n_batch - member_bits.count();
+      }
+
+      for (size_t j = 0; j < n_batch; ++j) {
+        const bool ok = member_bits.test(j);
+        auto node = node_from_page((char *) prev_reqs[j].buf, id2loc(batch_ids[j]));
         retset[i - N_READS + j].distance =
-            is_member ? node_distance_->compare_sym(query_buf->aligned_query_, node.coords, meta_.data_dim)
-                      : std::numeric_limits<float>::max();
-        if (is_member && node_out != nullptr) {
+            ok ? node_distance_->compare_sym(query_buf->aligned_query_, node.coords, meta_.data_dim)
+               : std::numeric_limits<float>::max();
+        if (ok && node_out != nullptr) {
           NodePayload payload;
           payload.coords.resize(meta_.data_dim);
           node_distance_->decode(node.coords, payload.coords.data(), meta_.data_dim);
-          if (meta_.attr_size > 0) payload.attrs = std::move(target_attrs);
-          node_out->insert(std::make_pair(id2tag(retset[i - N_READS + j].id), std::move(payload)));
+          if (meta_.attr_size > 0)
+            payload.attrs = std::move(batch_attrs[j]);
+          node_out->insert(std::make_pair(id2tag(batch_ids[j]), std::move(payload)));
         }
       }
       prev_reqs.clear();
@@ -263,8 +281,6 @@ namespace pipeann {
                                                    const uint64_t l_max, Selector *selector,
                                                    const Attributes &query_attrs, TagT *res_tags, float *res_dists,
                                                    const uint64_t beam_width, QueryStats *stats, NodeOut *node_out) {
-    auto always_member = [](unsigned) -> bool { return true; };
-    auto no_prefetch = [](unsigned) {};
     auto verify = [&](unsigned id, const DiskNode<T> &node) -> bool {
       auto target_attrs = Attributes::deserialize((char *) node.attrs);
       bool is_member = (selector == nullptr || selector->is_member(id, query_attrs, target_attrs));
@@ -276,9 +292,8 @@ namespace pipeann {
     };
 
     std::vector<Neighbor> full_retset;
-    this->pipe_search_common(query1, l_search, 0, l_search, l_max, beam_width, false, always_member, verify,
-                             no_prefetch, full_retset, stats, nullptr, std::numeric_limits<float>::infinity(),
-                             node_out);
+    this->pipe_search_common(query1, l_search, 0, l_search, l_max, beam_width, false, AlwaysTrue(), verify,
+                             full_retset, stats, nullptr, std::numeric_limits<float>::infinity(), node_out);
 
     return copy_top_k(full_retset, k_search, res_tags, res_dists);
   }
@@ -306,19 +321,16 @@ namespace pipeann {
       return is_member;
     };
 
-    auto is_member_approx = [&](unsigned id) -> bool { return selector->is_member_approx(id, query_attrs); };
-    // Prefetch the per-vector membership data a few neighbors ahead of the check;
-    // hides the random-access miss that dominates in-filter CPU (~27% latency cut,
-    // measured on SIFT1B b9 @1t, iso-recall/iso-IO).
-    auto prefetch_approx = [&](unsigned id) { selector->prefetch_approx(id, query_attrs); };
+    auto is_member_approx = [&](const uint32_t *ids, size_t n, Bitset *out) {
+      selector->is_member_approx(ids, n, query_attrs, out);
+    };
 
     std::vector<Neighbor> full_retset;
     // Pin the attr indexes' shared locks for the whole traversal so the
-    // per-neighbor is_member_approx calls above run lock-free.
+    // batched is_member_approx calls above run lock-free.
     selector->lock_shared();
     this->pipe_search_common(query1, l_search, 0, l_search, l_max, beam_width, true, is_member_approx, verify,
-                             prefetch_approx, full_retset, stats, nullptr, std::numeric_limits<float>::infinity(),
-                             node_out);
+                             full_retset, stats, nullptr, std::numeric_limits<float>::infinity(), node_out);
     selector->unlock_shared();
 
     return copy_top_k(full_retset, k_search, res_tags, res_dists);

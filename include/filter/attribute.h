@@ -293,16 +293,12 @@ namespace pipeann {
     // Pre-scan cold/rare attribute entries from SSD before graph traversal.
     // Returns a VectorIDList of cold-attribute matches for use in is_member_approx().
     virtual VectorIDList prepare_in_filter(const Attribute &query, AlignedFileReader *reader) = 0;
-    // Fast in-memory approximate membership check. Guarantees no false negatives:
-    // if it returns false, the vector is definitely invalid.
-    // Uses Bloom filters (for label attrs) or quantized values (for range attrs).
+    // Batched fast in-memory approximate membership check. Guarantees no false negatives:
+    // bit i of *is_member is 0 only if target_ids[i] is definitely invalid.
+    // Concrete implementations prefetch their per-vector structures across the batch.
     // The `list` parameter contains pre-scanned cold-attribute matches from prepare_in_filter().
-    virtual bool is_member_approx(uint32_t target_id, const Attribute &query, const VectorIDList &list) = 0;
-
-    // Prefetch the cacheline is_member_approx(target_id) will read (per-vector
-    // bucket id / bloom filter). Default no-op; overridden by indexes whose check
-    // is a random probe into a dataset-sized array.
-    virtual void prefetch_approx(uint32_t /*target_id*/, const Attribute & /*query*/, const VectorIDList & /*list*/) {}
+    virtual void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query,
+                                  const VectorIDList &list, Bitset *is_member) = 0;
 
     // In-filter search pins this for the whole graph traversal (see
     // Selector::lock_shared) instead of locking inside every is_member_approx
@@ -758,30 +754,37 @@ namespace pipeann {
       return pre_filter(cold_labels, reader);
     }
 
-    bool is_member_approx(uint32_t target_id, const Attribute &query, const VectorIDList &cold_list) override {
-      // First, check if the target_id is in the list.
-      if (std::binary_search(cold_list.begin(), cold_list.end(), target_id)) {
-        return true;
+    void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query, const VectorIDList &cold_list,
+                          Bitset *is_member) override {
+      is_member->reset();
+      Attribute hot_labels;
+      for (uint32_t label : query) {
+        if (!is_cold_label(label)) {
+          hot_labels.push_back(label);
+        }
       }
 
-      // For hot labels, use bloom filter to check if query in target_id's labels.
-      // No locking here: the caller holds lock_shared() across the traversal.
-      auto bf = get_bloom_filter(target_id);
-      for (auto &label : query) {
-        if (is_cold_label(label)) {
+      constexpr size_t kPrefetchDist = 16;
+      for (size_t i = 0; i < n && i < kPrefetchDist; ++i) {
+        pipeann::cpu_prefetch_t0(&bloom_filters_[(size_t) target_ids[i] * bloom_bytes_per_point_]);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        if (i + kPrefetchDist < n) {
+          pipeann::cpu_prefetch_t0(&bloom_filters_[(size_t) target_ids[i + kPrefetchDist] * bloom_bytes_per_point_]);
+        }
+        const uint32_t id = target_ids[i];
+        if (std::binary_search(cold_list.begin(), cold_list.end(), id)) {
+          is_member->set(i);
           continue;
         }
-        if (bf.contains(label)) {
-          return true;
+        auto bf = get_bloom_filter(id);
+        for (uint32_t label : hot_labels) {
+          if (bf.contains(label)) {
+            is_member->set(i);
+            break;
+          }
         }
       }
-      return false;
-    }
-
-    // Prefetch the per-vector bloom filter bytes (random probe into bloom_filters_,
-    // sized bloom_bytes_per_point_ * n_vectors) that is_member_approx will read.
-    void prefetch_approx(uint32_t target_id, const Attribute & /*query*/, const VectorIDList & /*cold*/) override {
-      pipeann::cpu_prefetch_t0(&bloom_filters_[(size_t) target_id * bloom_bytes_per_point_]);
     }
 
     // ---- AND semantics: all query labels must be present ----
@@ -904,32 +907,41 @@ namespace pipeann {
       return pre_filter_and(cold_labels, reader);
     }
 
-    bool is_member_approx_and(uint32_t target_id, const Attribute &query, const VectorIDList &cold_list) {
+    void is_member_approx_and(const uint32_t *target_ids, size_t n, const Attribute &query,
+                              const VectorIDList &cold_list, Bitset *is_member) {
+      is_member->reset();
       bool has_cold = false;
-      for (auto &label : query) {
+      Attribute hot_labels;
+      for (uint32_t label : query) {
         if (is_cold_label(label)) {
           has_cold = true;
-          break;
+        } else {
+          hot_labels.push_back(label);
         }
       }
 
-      // If there are cold labels, target must be in the intersection (cold_list).
-      if (has_cold && !std::binary_search(cold_list.begin(), cold_list.end(), target_id)) {
-        return false;
+      constexpr size_t kPrefetchDist = 16;
+      for (size_t i = 0; i < n && i < kPrefetchDist; ++i) {
+        pipeann::cpu_prefetch_t0(&bloom_filters_[(size_t) target_ids[i] * bloom_bytes_per_point_]);
       }
-
-      // All hot labels must pass bloom filter.
-      // No locking here: the caller holds lock_shared() across the traversal.
-      auto bf = get_bloom_filter(target_id);
-      for (auto &label : query) {
-        if (is_cold_label(label)) {
+      for (size_t i = 0; i < n; ++i) {
+        if (i + kPrefetchDist < n) {
+          pipeann::cpu_prefetch_t0(&bloom_filters_[(size_t) target_ids[i + kPrefetchDist] * bloom_bytes_per_point_]);
+        }
+        const uint32_t id = target_ids[i];
+        if (has_cold && !std::binary_search(cold_list.begin(), cold_list.end(), id)) {
           continue;
         }
-        if (!bf.contains(label)) {
-          return false;
+        auto bf = get_bloom_filter(id);
+        bool ok = true;
+        for (uint32_t label : hot_labels) {
+          if (!bf.contains(label)) {
+            ok = false;
+            break;
+          }
         }
+        is_member->set(i, ok);
       }
-      return true;
     }
 
     // Merge delta attributes with on-disk index.
@@ -1292,24 +1304,23 @@ namespace pipeann {
       return VectorIDList();
     }
 
-    // Approximate membership test using quantized bucket IDs.
-    // A vector is considered a member if its bucket range overlaps with the query range.
-    bool is_member_approx(uint32_t target_id, const Attribute &query, const VectorIDList &list) override {
-      // No locking here: the caller holds lock_shared() across the traversal.
-      uint32_t l = query[0], r = query.size() > 1 ? query[1] : l + 1;
-      // Use quantized bucket check if available.
-      uint8_t bid = bucket_ids_[target_id];
+    void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query,
+                          const VectorIDList & /*list*/, Bitset *is_member) override {
+      is_member->reset();
+      const uint32_t l = query[0];
+      const uint32_t r = query.size() > 1 ? query[1] : l + 1;
 
-      // Bucket bid covers [bucket_boundaries_[bid], bucket_boundaries_[bid+1]).
-      // Check if this range overlaps with [l, r).
-      return bucket_boundaries_[bid] < r && bucket_boundaries_[bid + 1] > l;
-    }
-
-    // The dominant cost of is_member_approx is this random probe into bucket_ids_
-    // (uint8_t per vector; ~1GB at 1e9 pts). Prefetch its cacheline so the check
-    // a few neighbors later hits L1/L2 instead of stalling on a memory read.
-    void prefetch_approx(uint32_t target_id, const Attribute & /*query*/, const VectorIDList & /*list*/) override {
-      pipeann::cpu_prefetch_t0(&bucket_ids_[target_id]);
+      constexpr size_t kPrefetchDist = 16;
+      for (size_t i = 0; i < n && i < kPrefetchDist; ++i) {
+        pipeann::cpu_prefetch_t0(&bucket_ids_[target_ids[i]]);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        if (i + kPrefetchDist < n) {
+          pipeann::cpu_prefetch_t0(&bucket_ids_[target_ids[i + kPrefetchDist]]);
+        }
+        uint8_t bid = bucket_ids_[target_ids[i]];
+        is_member->set(i, bucket_boundaries_[bid] < r && bucket_boundaries_[bid + 1] > l);
+      }
     }
 
    private:
@@ -1898,24 +1909,60 @@ namespace pipeann {
 
     // --- is_member_approx ---
 
-    bool is_member_approx(uint32_t target_id, const Attribute &query, const VectorIDList &) override {
-      // No locking here: the caller holds lock_shared() across the traversal.
-      return target_id < hashes_.size() && hashes_[target_id] == hash_packed(query);
+    void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query, const VectorIDList &cold_list,
+                          Bitset *is_member) override {
+      is_member->reset();
+      const uint32_t qh = hash_packed(query);
+      const size_t n_hashes = hashes_.size();
+
+      constexpr size_t kPrefetchDist = 16;
+      for (size_t i = 0; i < n && i < kPrefetchDist; ++i) {
+        if (target_ids[i] < n_hashes) {
+          pipeann::cpu_prefetch_t0(&hashes_[target_ids[i]]);
+        }
+      }
+      for (size_t i = 0; i < n; ++i) {
+        if (i + kPrefetchDist < n && target_ids[i + kPrefetchDist] < n_hashes) {
+          pipeann::cpu_prefetch_t0(&hashes_[target_ids[i + kPrefetchDist]]);
+        }
+        const uint32_t id = target_ids[i];
+        is_member->set(i, std::binary_search(cold_list.begin(), cold_list.end(), id) ||
+                              (id < n_hashes && hashes_[id] == qh));
+      }
     }
 
-    bool is_member_approx(uint32_t target_id, const Attribute &query, const VectorIDList &, Direction dir) {
-      if (target_id >= bucket_ids_[dir].size() || bucket_boundaries_[dir].empty())
-        return true;
+    void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query, const VectorIDList &,
+                          Direction dir, Bitset *is_member) {
+      is_member->reset();
+      if (bucket_boundaries_[dir].empty()) {
+        for (size_t i = 0; i < n; ++i) {
+          is_member->set(i);
+        }
+        return;
+      }
       Attribute lo = dir == PREFIX ? query : reverse_string_attr(query);
       Attribute hi = next_string_attr_prefix(lo);
       auto l = std::lower_bound(bucket_boundaries_[dir].begin(), bucket_boundaries_[dir].end(), lo, str_attr_less);
       auto r = hi.empty() ? bucket_boundaries_[dir].end()
                           : std::lower_bound(bucket_boundaries_[dir].begin(), bucket_boundaries_[dir].end(), hi,
                                              str_attr_less);
-      int lb = std::max<int>(0, (int) (l - bucket_boundaries_[dir].begin()) - 1);
-      int rb = std::min<int>((int) kBuckets - 1, (int) (r - bucket_boundaries_[dir].begin()) + 1);
-      uint32_t bid = bucket_ids_[dir][target_id];
-      return (int) bid >= lb && (int) bid <= rb;
+      const int lb = std::max<int>(0, (int) (l - bucket_boundaries_[dir].begin()) - 1);
+      const int rb = std::min<int>((int) kBuckets - 1, (int) (r - bucket_boundaries_[dir].begin()) + 1);
+      const size_t n_bids = bucket_ids_[dir].size();
+
+      constexpr size_t kPrefetchDist = 16;
+      for (size_t i = 0; i < n && i < kPrefetchDist; ++i) {
+        if (target_ids[i] < n_bids) {
+          pipeann::cpu_prefetch_t0(&bucket_ids_[dir][target_ids[i]]);
+        }
+      }
+      for (size_t i = 0; i < n; ++i) {
+        if (i + kPrefetchDist < n && target_ids[i + kPrefetchDist] < n_bids) {
+          pipeann::cpu_prefetch_t0(&bucket_ids_[dir][target_ids[i + kPrefetchDist]]);
+        }
+        const uint32_t id = target_ids[i];
+        is_member->set(i, id >= n_bids || ((int) bucket_ids_[dir][id] >= lb && (int) bucket_ids_[dir][id] <= rb));
+      }
     }
 
     // --- Insert / Merge ---

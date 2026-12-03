@@ -80,10 +80,17 @@ namespace {
       return python_self().attr("pre_filter")(query_attrs).cast<pipeann::VectorIDList>();
     }
 
-    bool is_member(uint32_t target_id, const pipeann::Attributes &query_attrs,
-                   const pipeann::Attributes &target_attrs) override {
+    using pipeann::Selector::is_member;
+    using pipeann::Selector::is_member_approx;
+
+    void is_member(const uint32_t *target_ids, size_t n, const pipeann::Attributes &query_attrs,
+                   const pipeann::Attributes *target_attrs, pipeann::Bitset *out) override {
       py::gil_scoped_acquire gil;
-      return python_self().attr("is_member")(target_id, query_attrs, target_attrs).cast<bool>();
+      out->reset();
+      py::object fn = python_self().attr("is_member");
+      for (size_t i = 0; i < n; ++i) {
+        out->set(i, fn(target_ids[i], query_attrs, target_attrs[i]).cast<bool>());
+      }
     }
 
     uint32_t estimate_infilter_reads(const pipeann::Attributes &query_attrs) override {
@@ -96,9 +103,14 @@ namespace {
       python_self().attr("prepare_in_filter")(query_attrs);
     }
 
-    bool is_member_approx(uint32_t target_id, const pipeann::Attributes &query_attrs) override {
+    void is_member_approx(const uint32_t *target_ids, size_t n, const pipeann::Attributes &query_attrs,
+                          pipeann::Bitset *out) override {
       py::gil_scoped_acquire gil;
-      return python_self().attr("is_member_approx")(target_id, query_attrs).cast<bool>();
+      out->reset();
+      py::object fn = python_self().attr("is_member_approx");
+      for (size_t i = 0; i < n; ++i) {
+        out->set(i, fn(target_ids[i], query_attrs).cast<bool>());
+      }
     }
   };
 }  // namespace
@@ -260,9 +272,17 @@ PYBIND11_MODULE(C, m) {
             self.prepare_in_filter(query_attrs, nullptr);
           },
           py::arg("query_attrs"))
-      .def("is_member", &pipeann::Selector::is_member, py::arg("target_id"), py::arg("query_attrs"),
-           py::arg("target_attrs"))
-      .def("is_member_approx", &pipeann::Selector::is_member_approx, py::arg("target_id"), py::arg("query_attrs"));
+      .def(
+          "is_member",
+          [](pipeann::Selector &self, uint32_t target_id, const pipeann::Attributes &query_attrs,
+             const pipeann::Attributes &target_attrs) { return self.is_member(target_id, query_attrs, target_attrs); },
+          py::arg("target_id"), py::arg("query_attrs"), py::arg("target_attrs"))
+      .def(
+          "is_member_approx",
+          [](pipeann::Selector &self, uint32_t target_id, const pipeann::Attributes &query_attrs) {
+            return self.is_member_approx(target_id, query_attrs);
+          },
+          py::arg("target_id"), py::arg("query_attrs"));
 
   py::class_<pipeann::AttrIndex, std::shared_ptr<pipeann::AttrIndex>>(m, "NativeAttrIndex")
       .def_property_readonly("attr_type",
