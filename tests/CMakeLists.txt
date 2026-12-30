@@ -35,5 +35,8 @@ target_link_libraries(build_disk_index_filtered ${PROJECT_NAME})
 add_executable(search_disk_index_filtered search_disk_index_filtered.cpp)
 target_link_libraries(search_disk_index_filtered ${PROJECT_NAME})
 
-add_executable(test_range_quantize test_range_quantize.cpp)
-target_link_libraries(test_range_quantize ${PROJECT_NAME})
+# The filter compiler references CityHash through string selectors. No disk I/O engine is needed.
+find_package(Threads REQUIRED)
+add_executable(test_range_quantize test_range_quantize.cpp ../src/utils/cityhash.cpp)
+target_link_libraries(test_range_quantize Threads::Threads)
+add_test(NAME range_quantize COMMAND test_range_quantize)

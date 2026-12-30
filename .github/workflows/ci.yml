@@ -63,6 +63,12 @@ jobs:
             pytest \
             pymilvus
 
+      - name: Test range quantization
+        run: |
+          cmake -S . -B build/range -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/range --target test_range_quantize
+          ctest --test-dir build/range --output-on-failure --no-tests=error -R '^range_quantize$'
+
       - name: Build PipeANN
         run: CMAKE_BUILD_PARALLEL_LEVEL=1 python setup.py build_ext --inplace
 

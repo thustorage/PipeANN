@@ -175,6 +175,7 @@ if(BLAS_FOUND)
 endif()
 
 add_subdirectory(src)
+enable_testing()
 add_subdirectory(tests)
 add_subdirectory(tests/utils)
 

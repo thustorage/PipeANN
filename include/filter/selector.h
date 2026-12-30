@@ -241,7 +241,7 @@ namespace pipeann {
       is_member->reset();
       const Attribute &query_attr = query_attrs.get(key_);
       const uint32_t l = query_attr[0];
-      const uint32_t r = query_attr.size() > 1 ? query_attr[1] : l + 1;
+      const uint64_t r = range_end_exclusive(query_attr);
       for (size_t i = 0; i < n; ++i) {
         if (!target_attrs[i].find(base_key_)) {
           continue;

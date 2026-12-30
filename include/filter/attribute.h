@@ -1032,6 +1032,11 @@ namespace pipeann {
     }
   };
 
+  // A single value is a point query. Its exclusive end can be UINT32_MAX + 1.
+  inline uint64_t range_end_exclusive(const Attribute &query) {
+    return query.size() > 1 ? query[1] : static_cast<uint64_t>(query[0]) + 1;
+  }
+
   // A scalar attr index tailored for sorted range filters:
   // In this format, attrs are stored in Structure of Arrays (SoA):
   // [attr1, attr2, ..., attrN][ID1, ID2, ..., IDN]
@@ -1208,7 +1213,11 @@ namespace pipeann {
     }
 
     auto get_range(const Attribute &query) {
-      uint32_t l = query[0], r = query.size() > 1 ? query[1] : l + 1;
+      const uint32_t l = query[0];
+      const uint64_t r = range_end_exclusive(query);
+      if (l >= r) {
+        return std::make_pair(histogram_.begin(), histogram_.begin());
+      }
       auto it1 = std::lower_bound(histogram_.begin(), histogram_.end(), l);
       if (it1 != histogram_.begin()) {
         it1 = std::prev(it1);
@@ -1230,11 +1239,13 @@ namespace pipeann {
     // False positives: vectors in boundary buckets whose exact value is outside [l, r).
     // We estimate precision using the histogram for TP and the bucket bounds for total positives.
     double estimate_precision(const Attribute &query) override {
+      // The router estimates precision before taking the traversal lock. Inserts can widen either bound.
+      std::shared_lock guard(delta_attrs_mu_);
       if (bucket_min_.empty()) {
         return 1.0;  // No quantization loaded, assume exact.
       }
-      uint64_t l = query[0];
-      uint64_t r = query.size() > 1 ? (uint64_t) query[1] : l + 1;
+      const uint32_t l = query[0];
+      const uint64_t r = range_end_exclusive(query);
       if (l >= r) {
         return 1.0;
       }
@@ -1250,7 +1261,7 @@ namespace pipeann {
         if (bucket_min_[i] > bucket_max_[i]) {
           continue;
         }
-        if ((uint64_t) bucket_min_[i] < r && (uint64_t) bucket_max_[i] >= l) {
+        if (bucket_min_[i] < r && bucket_max_[i] >= l) {
           uint32_t bucket_start = (uint64_t) i * base_n_vectors_ / n_buckets;
           uint32_t bucket_end = (uint64_t) (i + 1) * base_n_vectors_ / n_buckets;
           total_positive += bucket_end - bucket_start;
@@ -1272,9 +1283,17 @@ namespace pipeann {
     }
 
     VectorIDList pre_filter(const Attribute &query, AlignedFileReader *reader) override {
+      const uint32_t l = query[0];
+      const uint64_t r = range_end_exclusive(query);
+      if (l >= r) {
+        return {};
+      }
       auto [it1, it2] = get_range(query);
       size_t idx_l = (it1 - histogram_.begin()) * stride;
       size_t idx_r = std::min((it2 - histogram_.begin()) * stride, (size_t) base_n_vectors_);
+      // Small indexes use a one-value histogram stride. Read from the preceding sector
+      // boundary and let the exact lower_bound below skip the extra values.
+      idx_l -= idx_l % (SECTOR_LEN / sizeof(uint32_t));
       size_t n_elems = idx_r - idx_l;
 
       auto ctx = reader->get_ctx();
@@ -1295,7 +1314,6 @@ namespace pipeann {
         reader->read_fd(fd, reqs, ctx);
 
         // Attrs are sorted. Binary search on them to find exact [l, r) boundaries.
-        uint32_t l = query[0], r = query.size() > 1 ? query[1] : l + 1;
         auto begin_it = std::lower_bound(attr_buf, attr_buf + n_elems, l);
         auto end_it = std::lower_bound(attr_buf, attr_buf + n_elems, r);
         size_t start_idx = begin_it - attr_buf;
@@ -1308,7 +1326,6 @@ namespace pipeann {
         pipeann::aligned_free(id_buf);
       }
 
-      uint32_t l = query[0], r = query.size() > 1 ? query[1] : l + 1;
       delta_attrs_mu_.lock_shared();
       auto delta_it = delta_.lower_bound(l);
       while (delta_it != delta_.end() && delta_it->first < r) {
@@ -1334,8 +1351,8 @@ namespace pipeann {
     void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query, const ColdIDList & /*list*/,
                           Bitset *is_member) override {
       is_member->reset();
-      const uint64_t l = query[0];
-      const uint64_t r = query.size() > 1 ? (uint64_t) query[1] : l + 1;
+      const uint32_t l = query[0];
+      const uint64_t r = range_end_exclusive(query);
       if (l >= r) {
         return;
       }
@@ -1355,7 +1372,7 @@ namespace pipeann {
           pipeann::cpu_prefetch_t0(&bucket_ids_[target_ids[i + kPrefetchDist]]);
         }
         uint8_t bid = bucket_ids_[target_ids[i]];
-        is_member->set(i, (uint64_t) bucket_min_[bid] < r && (uint64_t) bucket_max_[bid] >= l);
+        is_member->set(i, bucket_min_[bid] < r && bucket_max_[bid] >= l);
       }
     }
 
@@ -1450,9 +1467,10 @@ namespace pipeann {
                                     reader.read((char *) bucket_min_.data(), n_buckets * sizeof(uint32_t)) &&
                                     reader.read((char *) bucket_max_.data(), n_buckets * sizeof(uint32_t));
       if (!has_exact_bounds) {
-        // Legacy .quantize file fallback: conservative inclusive upper bound prevents false negatives.
+        // Legacy inserts outside the initial range were assigned to the first or last bucket
+        // without updating the boundaries. Interior buckets can share their endpoints.
         for (uint32_t b = 0; b < n_buckets; b++) {
-          bucket_min_[b] = compat_boundaries[b];
+          bucket_min_[b] = b == 0 ? 0 : compat_boundaries[b];
           bucket_max_[b] = (b + 1 < n_buckets) ? compat_boundaries[b + 1] : std::numeric_limits<uint32_t>::max();
         }
       }
