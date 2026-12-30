@@ -1032,6 +1032,11 @@ namespace pipeann {
     }
   };
 
+  // A single value is a point query. Its exclusive end can be UINT32_MAX + 1.
+  inline uint64_t range_end_exclusive(const Attribute &query) {
+    return query.size() > 1 ? query[1] : static_cast<uint64_t>(query[0]) + 1;
+  }
+
   // A scalar attr index tailored for sorted range filters:
   // In this format, attrs are stored in Structure of Arrays (SoA):
   // [attr1, attr2, ..., attrN][ID1, ID2, ..., IDN]
@@ -1051,8 +1056,11 @@ namespace pipeann {
     // Quantized in-memory representation for is_member_approx.
     // bucket_ids_[vector_id] = bucket index (0..kQuantizeBuckets-1)
     std::vector<uint8_t> bucket_ids_;
-    // bucket_boundaries_[i] = minimum attr value for bucket i; bucket_boundaries_[kQuantizeBuckets] = max_val+1
-    std::vector<uint32_t> bucket_boundaries_;
+    // Inclusive [bucket_min_[b], bucket_max_[b]] bounds per bucket.
+    // Empty buckets (only possible when n_vectors < kQuantizeBuckets) have bucket_min_[b] > bucket_max_[b].
+    std::vector<uint32_t> bucket_min_;
+    std::vector<uint32_t> bucket_max_;
+    static constexpr uint32_t kQuantizeBoundsMagic = 0x51424D58u;  // "QBMX"
 
     SortedRangeAttrIndex(const std::string &filename, uint64_t n_vectors) : AttrIndex(filename, n_vectors) {
       ids_offset = ROUND_UP(base_n_vectors_ * sizeof(uint32_t), SECTOR_LEN);
@@ -1164,12 +1172,25 @@ namespace pipeann {
       delta_bytes_ += 2 * sizeof(uint32_t);
       atomic_max(n_vectors, (uint64_t) vector_id + 1);
 
-      if (unlikely(vector_id >= bucket_ids_.size())) {
-        bucket_ids_.resize(std::max(1.5 * vector_id, 1024.0));
+      if (!bucket_min_.empty()) {
+        if (unlikely(vector_id >= bucket_ids_.size())) {
+          bucket_ids_.resize(std::max<size_t>((size_t) (1.5 * (vector_id + 1)), 1024));
+        }
+        uint32_t bid = 0;
+        for (uint32_t b = 0; b < bucket_min_.size(); b++) {
+          if (bucket_min_[b] <= bucket_max_[b] && bucket_min_[b] <= value) {
+            bid = b;
+          }
+        }
+        bucket_ids_[vector_id] = (uint8_t) bid;
+        if (bucket_min_[bid] > bucket_max_[bid]) {
+          bucket_min_[bid] = value;
+          bucket_max_[bid] = value;
+        } else {
+          bucket_min_[bid] = std::min(bucket_min_[bid], value);
+          bucket_max_[bid] = std::max(bucket_max_[bid], value);
+        }
       }
-      auto it = std::upper_bound(bucket_boundaries_.begin(), bucket_boundaries_.end(), value);
-      uint32_t bid = it == bucket_boundaries_.begin() ? 0 : (uint32_t) (it - bucket_boundaries_.begin() - 1);
-      bucket_ids_[vector_id] = (uint8_t) std::min(bid, kQuantizeBuckets - 1);
 
       if (delta_bytes_ >= std::max<uint64_t>(4 * 1024 * 1024, 2 * sizeof(uint32_t) * base_n_vectors_ / 8)) {
         do_merge(libcuckoo::cuckoohash_map<uint32_t, uint32_t>());
@@ -1192,7 +1213,11 @@ namespace pipeann {
     }
 
     auto get_range(const Attribute &query) {
-      uint32_t l = query[0], r = query.size() > 1 ? query[1] : l + 1;
+      const uint32_t l = query[0];
+      const uint64_t r = range_end_exclusive(query);
+      if (l >= r) {
+        return std::make_pair(histogram_.begin(), histogram_.begin());
+      }
       auto it1 = std::lower_bound(histogram_.begin(), histogram_.end(), l);
       if (it1 != histogram_.begin()) {
         it1 = std::prev(it1);
@@ -1209,31 +1234,36 @@ namespace pipeann {
     }
 
     // Estimate the precision of quantized approximate membership test.
-    // The quantized value covers a bucket range [bucket_boundaries_[i], bucket_boundaries_[i+1]).
+    // Each non-empty bucket covers an inclusive range [bucket_min_[i], bucket_max_[i]].
     // True positives: vectors whose exact value is in [l, r).
     // False positives: vectors in boundary buckets whose exact value is outside [l, r).
-    // We estimate precision using the histogram for TP and the bucket boundaries for total positives.
+    // We estimate precision using the histogram for TP and the bucket bounds for total positives.
     double estimate_precision(const Attribute &query) override {
-      if (bucket_boundaries_.empty()) {
+      // The router estimates precision before taking the traversal lock. Inserts can widen either bound.
+      std::shared_lock guard(delta_attrs_mu_);
+      if (bucket_min_.empty()) {
         return 1.0;  // No quantization loaded, assume exact.
       }
-      uint32_t l = query[0], r = query.size() > 1 ? query[1] : l + 1;
+      const uint32_t l = query[0];
+      const uint64_t r = range_end_exclusive(query);
+      if (l >= r) {
+        return 1.0;
+      }
 
-      // Find the bucket range that overlaps with [l, r).
-      // A bucket i covers [bucket_boundaries_[i], bucket_boundaries_[i+1]).
-      // Bucket i overlaps [l,r) iff bucket_boundaries_[i] < r && bucket_boundaries_[i+1] > l.
+      // Find the buckets that overlap with [l, r).
+      // Bucket i (inclusive [b_lo, b_hi]) overlaps [l, r) iff b_lo < r && b_hi >= l.
       uint32_t tp = estimate_count(query);  // Approximate true positive count from histogram.
 
       // Count total positives from quantized buckets (all vectors in overlapping buckets).
+      const uint32_t n_buckets = bucket_min_.size();
       uint32_t total_positive = 0;
-      for (uint32_t i = 0; i < kQuantizeBuckets; i++) {
-        uint32_t b_lo = bucket_boundaries_[i];
-        uint32_t b_hi = bucket_boundaries_[i + 1];
-        if (b_lo < r && b_hi > l) {
-          // This bucket overlaps with [l, r).
-          // Count vectors in this bucket using bucket_boundaries_ stride.
-          uint32_t bucket_start = (uint64_t) i * base_n_vectors_ / kQuantizeBuckets;
-          uint32_t bucket_end = (uint64_t) (i + 1) * base_n_vectors_ / kQuantizeBuckets;
+      for (uint32_t i = 0; i < n_buckets; i++) {
+        if (bucket_min_[i] > bucket_max_[i]) {
+          continue;
+        }
+        if (bucket_min_[i] < r && bucket_max_[i] >= l) {
+          uint32_t bucket_start = (uint64_t) i * base_n_vectors_ / n_buckets;
+          uint32_t bucket_end = (uint64_t) (i + 1) * base_n_vectors_ / n_buckets;
           total_positive += bucket_end - bucket_start;
         }
       }
@@ -1253,9 +1283,17 @@ namespace pipeann {
     }
 
     VectorIDList pre_filter(const Attribute &query, AlignedFileReader *reader) override {
+      const uint32_t l = query[0];
+      const uint64_t r = range_end_exclusive(query);
+      if (l >= r) {
+        return {};
+      }
       auto [it1, it2] = get_range(query);
       size_t idx_l = (it1 - histogram_.begin()) * stride;
       size_t idx_r = std::min((it2 - histogram_.begin()) * stride, (size_t) base_n_vectors_);
+      // Small indexes use a one-value histogram stride. Read from the preceding sector
+      // boundary and let the exact lower_bound below skip the extra values.
+      idx_l -= idx_l % (SECTOR_LEN / sizeof(uint32_t));
       size_t n_elems = idx_r - idx_l;
 
       auto ctx = reader->get_ctx();
@@ -1276,7 +1314,6 @@ namespace pipeann {
         reader->read_fd(fd, reqs, ctx);
 
         // Attrs are sorted. Binary search on them to find exact [l, r) boundaries.
-        uint32_t l = query[0], r = query.size() > 1 ? query[1] : l + 1;
         auto begin_it = std::lower_bound(attr_buf, attr_buf + n_elems, l);
         auto end_it = std::lower_bound(attr_buf, attr_buf + n_elems, r);
         size_t start_idx = begin_it - attr_buf;
@@ -1289,7 +1326,6 @@ namespace pipeann {
         pipeann::aligned_free(id_buf);
       }
 
-      uint32_t l = query[0], r = query.size() > 1 ? query[1] : l + 1;
       delta_attrs_mu_.lock_shared();
       auto delta_it = delta_.lower_bound(l);
       while (delta_it != delta_.end() && delta_it->first < r) {
@@ -1312,11 +1348,20 @@ namespace pipeann {
       return ColdIDList();
     }
 
-    void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query,
-                          const ColdIDList & /*list*/, Bitset *is_member) override {
+    void is_member_approx(const uint32_t *target_ids, size_t n, const Attribute &query, const ColdIDList & /*list*/,
+                          Bitset *is_member) override {
       is_member->reset();
       const uint32_t l = query[0];
-      const uint32_t r = query.size() > 1 ? query[1] : l + 1;
+      const uint64_t r = range_end_exclusive(query);
+      if (l >= r) {
+        return;
+      }
+      if (bucket_min_.empty()) {
+        for (size_t i = 0; i < n; ++i) {
+          is_member->set(i);
+        }
+        return;
+      }
 
       constexpr size_t kPrefetchDist = 16;
       for (size_t i = 0; i < n && i < kPrefetchDist; ++i) {
@@ -1327,7 +1372,7 @@ namespace pipeann {
           pipeann::cpu_prefetch_t0(&bucket_ids_[target_ids[i + kPrefetchDist]]);
         }
         uint8_t bid = bucket_ids_[target_ids[i]];
-        is_member->set(i, bucket_boundaries_[bid] < r && bucket_boundaries_[bid + 1] > l);
+        is_member->set(i, bucket_min_[bid] < r && bucket_max_[bid] >= l);
       }
     }
 
@@ -1335,40 +1380,65 @@ namespace pipeann {
     // Build quantized bucket IDs from sorted attrs and sorted IDs.
     // sorted_attrs[i] and sorted_ids[i] are sorted by attr value.
     void build_quantized_buckets(const std::vector<uint32_t> &sorted_attrs, const std::vector<uint32_t> &sorted_ids) {
-      bucket_boundaries_.resize(kQuantizeBuckets + 1);
-      bucket_ids_.resize(n_vectors);
-
-      // Divide sorted vectors into kQuantizeBuckets equal-depth buckets.
-
-      for (uint32_t b = 0; b < kQuantizeBuckets; b++) {
-        size_t idx = (uint64_t) b * n_vectors / kQuantizeBuckets;
-        bucket_boundaries_[b] = sorted_attrs[idx];
+      bucket_min_.assign(kQuantizeBuckets, std::numeric_limits<uint32_t>::max());
+      bucket_max_.assign(kQuantizeBuckets, 0);
+      bucket_ids_.resize(sorted_ids.size());
+      const size_t n = sorted_attrs.size();
+      if (n == 0) {
+        return;
       }
-      // sentinel: upper bound of the last bucket.
-      bucket_boundaries_[kQuantizeBuckets] = sorted_attrs[n_vectors - 1] + 1;
 
-      // Assign bucket IDs to each vector by its original ID.
-      for (size_t i = 0; i < n_vectors; i++) {
-        uint8_t bid = (uint8_t) std::min((uint32_t) (i * kQuantizeBuckets / n_vectors), kQuantizeBuckets - 1);
-        bucket_ids_[sorted_ids[i]] = bid;
+      // Partition sorted vectors into kQuantizeBuckets equal-depth buckets using
+      // the same [start, end) range for both inclusive bounds and bucket IDs.
+      for (uint32_t b = 0; b < kQuantizeBuckets; b++) {
+        size_t start = (uint64_t) b * n / kQuantizeBuckets;
+        size_t end = (uint64_t) (b + 1) * n / kQuantizeBuckets;
+        if (start == end) {
+          continue;
+        }
+        bucket_min_[b] = sorted_attrs[start];
+        bucket_max_[b] = sorted_attrs[end - 1];
+        for (size_t i = start; i < end; i++) {
+          bucket_ids_[sorted_ids[i]] = (uint8_t) b;
+        }
       }
     }
 
     void save_quantized_buckets() {
+      if (bucket_min_.empty() || bucket_min_.size() != bucket_max_.size()) {
+        return;
+      }
       std::string quant_file = filename + ".quantize";
       std::ofstream writer(quant_file, std::ios::binary);
       if (!writer.is_open()) {
         LOG(ERROR) << "Failed to open quantize file: " << quant_file;
         return;
       }
-      // Write bucket boundaries: (kQuantizeBuckets + 1) uint32_t values.
-      uint32_t n_buckets = kQuantizeBuckets;
+      // Write legacy boundary prefix for compatibility, followed by exact inclusive min/max footer.
+      uint32_t n_buckets = bucket_min_.size();
+      std::vector<uint32_t> compat_boundaries(n_buckets + 1, 0);
+      uint32_t last_max = 0;
+      for (uint32_t b = 0; b < n_buckets; b++) {
+        if (bucket_min_[b] <= bucket_max_[b]) {
+          compat_boundaries[b] = bucket_min_[b];
+          last_max = bucket_max_[b];
+        } else {
+          compat_boundaries[b] = last_max;
+        }
+      }
+      compat_boundaries[n_buckets] =
+          last_max < std::numeric_limits<uint32_t>::max() ? last_max + 1 : std::numeric_limits<uint32_t>::max();
       writer.write((char *) &n_buckets, sizeof(uint32_t));
-      writer.write((char *) bucket_boundaries_.data(), (kQuantizeBuckets + 1) * sizeof(uint32_t));
+      writer.write((char *) compat_boundaries.data(), (n_buckets + 1) * sizeof(uint32_t));
       // Write bucket IDs: n_vectors uint8_t values.
       uint32_t n_pts = bucket_ids_.size();
       writer.write((char *) &n_pts, sizeof(uint32_t));
       writer.write((char *) bucket_ids_.data(), n_pts * sizeof(uint8_t));
+      // Append exact inclusive [bucket_min_, bucket_max_] bounds.
+      uint32_t magic = kQuantizeBoundsMagic;
+      writer.write((char *) &magic, sizeof(uint32_t));
+      writer.write((char *) bucket_min_.data(), n_buckets * sizeof(uint32_t));
+      writer.write((char *) bucket_max_.data(), n_buckets * sizeof(uint32_t));
       writer.close();
       LOG(INFO) << "Saved quantized buckets to " << quant_file;
     }
@@ -1382,13 +1452,28 @@ namespace pipeann {
       }
       uint32_t n_buckets;
       reader.read((char *) &n_buckets, sizeof(uint32_t));
-      bucket_boundaries_.resize(n_buckets + 1);
-      reader.read((char *) bucket_boundaries_.data(), (n_buckets + 1) * sizeof(uint32_t));
+      std::vector<uint32_t> compat_boundaries(n_buckets + 1);
+      reader.read((char *) compat_boundaries.data(), (n_buckets + 1) * sizeof(uint32_t));
 
       uint32_t n_pts;
       reader.read((char *) &n_pts, sizeof(uint32_t));
       bucket_ids_.resize(n_pts);
       reader.read((char *) bucket_ids_.data(), n_pts * sizeof(uint8_t));
+
+      bucket_min_.resize(n_buckets);
+      bucket_max_.resize(n_buckets);
+      uint32_t magic = 0;
+      const bool has_exact_bounds = reader.read((char *) &magic, sizeof(uint32_t)) && magic == kQuantizeBoundsMagic &&
+                                    reader.read((char *) bucket_min_.data(), n_buckets * sizeof(uint32_t)) &&
+                                    reader.read((char *) bucket_max_.data(), n_buckets * sizeof(uint32_t));
+      if (!has_exact_bounds) {
+        // Legacy inserts outside the initial range were assigned to the first or last bucket
+        // without updating the boundaries. Interior buckets can share their endpoints.
+        for (uint32_t b = 0; b < n_buckets; b++) {
+          bucket_min_[b] = b == 0 ? 0 : compat_boundaries[b];
+          bucket_max_[b] = (b + 1 < n_buckets) ? compat_boundaries[b + 1] : std::numeric_limits<uint32_t>::max();
+        }
+      }
       reader.close();
       LOG(INFO) << "Loaded quantized buckets from " << quant_file << ": " << n_buckets << " buckets, " << n_pts
                 << " vectors";

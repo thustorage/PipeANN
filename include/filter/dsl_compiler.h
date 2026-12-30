@@ -92,9 +92,8 @@ namespace pipeann::dsl {
           return new LabelOrSelector(slot, info.key, info.attr_index);
         }
         if (info.type == "range") {
-          uint32_t v = to_u32(val);
-          uint32_t hi = (v == std::numeric_limits<uint32_t>::max()) ? v : v + 1;
-          uint32_t slot = alloc_slot(cf.attrs_template, Attribute{v, hi});
+          // Keep equality as a point so the exclusive end need not fit in uint32_t.
+          uint32_t slot = alloc_slot(cf.attrs_template, Attribute{to_u32(val)});
           return new RangeSelector(slot, info.key, info.attr_index);
         }
         Attribute rec;
